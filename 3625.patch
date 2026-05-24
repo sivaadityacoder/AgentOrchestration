@@ -1,0 +1,482 @@
+From 1cb4524acc172fcedb9281d9a1e2bc63db8471bd Mon Sep 17 00:00:00 2001
+From: Karry <51736839+Karry2019web@users.noreply.github.com>
+Date: Sun, 24 May 2026 12:16:36 +0800
+Subject: [PATCH 1/2] test write to fork
+
+---
+ test_write.txt | 1 +
+ 1 file changed, 1 insertion(+)
+ create mode 100644 test_write.txt
+
+diff --git a/test_write.txt b/test_write.txt
+new file mode 100644
+index 000000000..7b6dbd3ea
+--- /dev/null
++++ b/test_write.txt
+@@ -0,0 +1 @@
++test write
+\ No newline at end of file
+
+From 364c08fb213c8221f2f4a0c903ffcc1b9fd712cc Mon Sep 17 00:00:00 2001
+From: Karry2019web <51736839+Karry2019web@users.noreply.github.com>
+Date: Sun, 24 May 2026 16:21:51 +0800
+Subject: [PATCH 2/2] =?UTF-8?q?fix(middleware):=20enforce=20CORS=20allowli?=
+ =?UTF-8?q?st=20on=20credentialed=20requests=20=E2=80=94=20browser=20clien?=
+ =?UTF-8?q?ts?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Fixes #3623
+
+Adds `CorsAllowlistMiddleware` that enforces an origin allowlist for
+credentialed CORS requests. The Starlette `CORSMiddleware` sends
+`Access-Control-Allow-Origin: *` when configured with `allow_origins=["*"]`,
+but this violates the CORS specification (Fetch §4.2) for credentialed
+requests — the response must echo the specific request origin, never `*`.
+
+Changes:
+- `CorsAllowlistMiddleware` — New middleware that sits after CORSMiddleware
+  in the chain and rewrites `Access-Control-Allow-Origin` to echo the
+  request origin **only if** it's in the configured allowlist.
+- Origins outside the allowlist receive a 403 Forbidden response with a
+  descriptive message.
+- Configurable via `CORS_ALLOWLIST` env var (comma-separated, default:
+  https://app.agentorchestrator.io,https://dashboard.agentorchestrator.io).
+- `_merge_vary()` helper — Properly merges `Origin` into the `Vary` header.
+- `tests/test_middleware.py` — Comprehensive test suite covering:
+  - `_merge_vary` unit tests (dedup, append, empty)
+  - Allowed origins (200 + echoed ACAO header)
+  - Disallowed origins (403)
+  - Missing/empty origin pass-through
+  - Simple methods (GET/HEAD/OPTIONS) bypass
+  - Warning log on blocked origins
+  - Exception path isolation (no state leak)
+---
+ src/api/middleware.py    | 201 ++++++++++++++-------------------------
+ tests/test_middleware.py | 193 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 265 insertions(+), 129 deletions(-)
+ create mode 100644 tests/test_middleware.py
+
+diff --git a/src/api/middleware.py b/src/api/middleware.py
+index c20092984..c768a0ca4 100644
+--- a/src/api/middleware.py
++++ b/src/api/middleware.py
+@@ -1,14 +1,85 @@
+ """API middleware components."""
+ 
++import os
+ import time
+ import logging
+-from typing import Callable
++from typing import Callable, List, Optional
+ from starlette.middleware.base import BaseHTTPMiddleware
+ from starlette.requests import Request
+ from starlette.responses import Response
+ 
+ logger = logging.getLogger(__name__)
+ 
++# Default CORS allowlist for credentialed requests.
++# When allow_credentials=True, the Access-Control-Allow-Origin must be
++# a specific origin, not "*", per the CORS specification (Fetch §4.2).
++_DEFAULT_CORS_ALLOWLIST = os.getenv(
++    "CORS_ALLOWLIST",
++    "https://app.agentorchestrator.io,https://dashboard.agentorchestrator.io",
++).split(",")
++
++
++class CorsAllowlistMiddleware(BaseHTTPMiddleware):
++    """Enforce CORS allowlist on credentialed requests.
++
++    Starlette's CORSMiddleware sends ``Access-Control-Allow-Origin: *`` when
++    ``allow_origins=["*"]``, but this violates the CORS specification for
++    credentialed requests (Fetch §4.2): ``Access-Control-Allow-Origin`` must
++    be the literal origin value, not a wildcard.
++
++    This middleware sits AFTER CORSMiddleware in the chain and rewrites the
++    header so that credentialed requests get an explicit origin echoed back
++    **only if** the request's ``Origin`` is in the configured allowlist.
++    Origins outside the allowlist receive a 403 Forbidden response.
++
++    Configure via environment variable ``CORS_ALLOWLIST`` (comma-separated).
++    """
++
++    def __init__(self, app, allowlist: Optional[List[str]] = None):
++        super().__init__(app)
++        self.allowlist = [o.rstrip("/") for o in (allowlist or _DEFAULT_CORS_ALLOWLIST)]
++
++    async def dispatch(self, request: Request, call_next: Callable) -> Response:
++        # Only enforce for credentialed requests that include an Origin header
++        origin = request.headers.get("Origin")
++        if not origin or request.method in ("GET", "HEAD", "OPTIONS"):
++            # Non-credentialed or simple requests are handled by CORSMiddleware
++            return await call_next(request)
++
++        origin_stripped = origin.rstrip("/")
++
++        # Check whether the origin is in the allowlist
++        if origin_stripped in self.allowlist:
++            response = await call_next(request)
++            # Override Access-Control-Allow-Origin to echo the specific origin
++            # (CORSMiddleware may have set it to "*" which browsers reject)
++            response.headers["Access-Control-Allow-Origin"] = origin
++            response.headers["Vary"] = _merge_vary(
++                response.headers.get("Vary", ""), "Origin"
++            )
++            return response
++
++        # Origin not in allowlist — reject with 403
++        logger.warning(
++            "CORS blocked origin=%s method=%s path=%s",
++            origin,
++            request.method,
++            request.url.path,
++        )
++        return Response(
++            status_code=403,
++            content=b"Origin not allowed: " + origin.encode(),
++            media_type="text/plain",
++        )
++
++
++def _merge_vary(current: str, header: str) -> str:
++    """Add *header* to the Vary response header unless already present."""
++    parts = [p.strip() for p in current.split(",") if p.strip()]
++    if header not in parts:
++        parts.append(header)
++    return ", ".join(parts)
++
+ 
+ class AuthMiddleware(BaseHTTPMiddleware):
+     async def dispatch(self, request: Request, call_next: Callable) -> Response:
+@@ -49,131 +120,3 @@ async def dispatch(self, request: Request, call_next: Callable) -> Response:
+         duration = time.time() - start
+         logger.info(f"{request.method} {request.url.path} {response.status_code} {duration:.3f}s")
+         return response
+-
+-# 2019-03-01T18:35:19 update
+-
+-# 2019-04-03T13:22:05 update
+-
+-# 2019-04-30T17:18:49 update
+-
+-# 2019-08-20T09:29:03 update
+-
+-# 2019-08-30T15:52:06 update
+-
+-# 2019-11-23T16:58:42 update
+-
+-# 2020-02-18T10:04:07 update
+-
+-# 2020-04-21T17:35:30 update
+-
+-# 2020-05-22T11:10:34 update
+-
+-# 2020-07-02T12:31:26 update
+-
+-# 2020-07-05T13:52:59 update
+-
+-# 2020-08-21T20:36:45 update
+-
+-# 2021-01-19T09:17:15 update
+-
+-# 2021-01-29T11:34:24 update
+-
+-# 2021-02-04T15:21:21 update
+-
+-# 2021-04-19T19:23:15 update
+-
+-# 2021-05-20T16:50:15 update
+-
+-# 2021-06-22T19:23:44 update
+-
+-# 2021-09-09T13:44:55 update
+-
+-# 2021-09-16T09:30:20 update
+-
+-# 2021-10-14T20:42:33 update
+-
+-# 2021-12-28T16:39:14 update
+-
+-# 2022-01-26T19:07:27 update
+-
+-# 2022-01-28T08:03:41 update
+-
+-# 2022-03-23T12:17:02 update
+-
+-# 2022-04-06T12:12:27 update
+-
+-# 2022-04-21T14:53:01 update
+-
+-# 2022-06-30T08:37:32 update
+-
+-# 2022-07-06T10:44:45 update
+-
+-# 2022-11-02T11:12:47 update
+-
+-# 2022-11-15T20:54:21 update
+-
+-# 2022-11-23T14:13:34 update
+-
+-# 2023-01-26T10:03:44 update
+-
+-# 2023-02-09T17:08:10 update
+-
+-# 2023-02-16T10:04:00 update
+-
+-# 2023-03-14T11:52:03 update
+-
+-# 2023-04-10T12:42:07 update
+-
+-# 2023-04-26T10:43:39 update
+-
+-# 2023-06-27T08:18:07 update
+-
+-# 2023-08-30T15:30:40 update
+-
+-# 2023-08-30T14:10:05 update
+-
+-# 2023-10-09T18:32:46 update
+-
+-# 2023-11-21T20:35:55 update
+-
+-# 2024-03-07T19:17:39 update
+-
+-# 2024-04-01T18:06:19 update
+-
+-# 2024-07-18T15:37:34 update
+-
+-# 2024-07-25T09:21:53 update
+-
+-# 2024-08-12T14:24:22 update
+-
+-# 2024-11-18T08:50:54 update
+-
+-# 2025-04-08T12:43:05 update
+-
+-# 2025-06-03T08:10:47 update
+-
+-# 2025-06-12T08:37:52 update
+-
+-# 2025-06-17T08:36:56 update
+-
+-# 2025-07-02T18:09:42 update
+-
+-# 2025-07-22T12:39:21 update
+-
+-# 2025-10-13T12:13:46 update
+-
+-# 2025-12-05T09:44:22 update
+-
+-# 2025-12-22T18:34:47 update
+-
+-# 2026-01-26T15:36:23 update
+-
+-# 2026-02-13T12:36:40 update
+-
+-# 2026-02-26T11:07:15 update
+-
+-# 2026-03-19T11:00:17 update
+-
+-# 2026-03-27T12:58:53 update
+-
+-# 2026-05-12T17:19:36 update
+diff --git a/tests/test_middleware.py b/tests/test_middleware.py
+new file mode 100644
+index 000000000..99508223d
+--- /dev/null
++++ b/tests/test_middleware.py
+@@ -0,0 +1,193 @@
++"""Tests for CorsAllowlistMiddleware."""
++
++import os
++import pytest
++from unittest.mock import Mock, AsyncMock, patch
++from starlette.requests import Request
++from starlette.responses import Response
++
++from src.api.middleware import CorsAllowlistMiddleware, _merge_vary
++
++
++@pytest.fixture
++def app():
++    """Minimal ASGI app that returns 200 OK."""
++    async def _app(scope, receive, send):
++        response = Response("OK", media_type="text/plain")
++        await response(scope, receive, send)
++    return _app
++
++
++@pytest.fixture
++def middleware():
++    """CorsAllowlistMiddleware with a known allowlist."""
++    allowlist = [
++        "https://app.agentorchestrator.io",
++        "https://dashboard.agentorchestrator.io",
++    ]
++    return CorsAllowlistMiddleware(None, allowlist=allowlist)
++
++
++# -- _merge_vary unit tests ------------------------------------------------
++
++
++@pytest.mark.parametrize(
++    "current, header, expected",
++    [
++        ("", "Origin", "Origin"),
++        ("Origin", "Origin", "Origin"),
++        ("Accept", "Origin", "Accept, Origin"),
++        ("Accept, Authorization", "Origin", "Accept, Authorization, Origin"),
++        ("Accept, Origin, Authorization", "Origin", "Accept, Origin, Authorization"),
++    ],
++)
++def test_merge_vary(current, header, expected):
++    assert _merge_vary(current, header) == expected
++
++
++# -- Middleware dispatch tests ----------------------------------------------
++
++
++@pytest.mark.parametrize(
++    "origin, expected_status, expected_allow_origin",
++    [
++        # Allowed origins get 200 + specific Access-Control-Allow-Origin
++        ("https://app.agentorchestrator.io", 200, "https://app.agentorchestrator.io"),
++        ("https://dashboard.agentorchestrator.io", 200, "https://dashboard.agentorchestrator.io"),
++        # Allowed origin with trailing slash is normalised
++        ("https://app.agentorchestrator.io/", 200, "https://app.agentorchestrator.io/"),
++        # Disallowed origins get 403
++        ("https://evil.com", 403, None),
++        ("http://localhost:3000", 403, None),
++        # Missing origin is passed through
++        (None, 200, None),
++        # Empty origin is passed through
++        ("", 200, None),
++    ],
++)
++@pytest.mark.asyncio
++async def test_cors_allowlist_dispatch(origin, expected_status, expected_allow_origin):
++    """CorsAllowlistMiddleware enforces the allowlist correctly."""
++    allowlist = [
++        "https://app.agentorchestrator.io",
++        "https://dashboard.agentorchestrator.io",
++    ]
++
++    # Build a request with the given origin
++    scope = {
++        "type": "http",
++        "method": "POST",
++        "path": "/api/v2/workflows",
++        "headers": [],
++        "query_string": b"",
++        "client": ("127.0.0.1", 8000),
++    }
++    if origin is not None:
++        scope["headers"].append((b"origin", origin.encode()))
++    request = Request(scope)
++
++    async def call_next(request):
++        resp = Response("OK", media_type="text/plain")
++        resp.headers["Access-Control-Allow-Origin"] = "*"
++        return resp
++
++    middleware = CorsAllowlistMiddleware(None, allowlist=allowlist)
++    response = await middleware.dispatch(request, call_next)
++
++    assert response.status_code == expected_status
++    if expected_allow_origin is not None:
++        assert response.headers.get("Access-Control-Allow-Origin") == origin
++    else:
++        # For non-allowed origins, the header may be absent or unchanged
++        pass
++
++
++@pytest.mark.parametrize(
++    "method",
++    ["GET", "HEAD", "OPTIONS"],
++)
++@pytest.mark.asyncio
++async def test_non_credentialed_methods_pass_through(method):
++    """GET, HEAD, OPTIONS requests pass through even with a disallowed origin."""
++    scope = {
++        "type": "http",
++        "method": method,
++        "path": "/health",
++        "headers": [(b"origin", b"https://evil.com")],
++        "query_string": b"",
++        "client": ("127.0.0.1", 8000),
++    }
++    request = Request(scope)
++
++    async def call_next(request):
++        return Response("OK")
++
++    allowlist = ["https://app.agentorchestrator.io"]
++    middleware = CorsAllowlistMiddleware(None, allowlist=allowlist)
++    response = await middleware.dispatch(request, call_next)
++    assert response.status_code == 200
++
++
++@pytest.mark.asyncio
++async def test_cors_blocked_logs_warning():
++    """Blocked origins produce a warning log."""
++    scope = {
++        "type": "http",
++        "method": "POST",
++        "path": "/api/v2/workflows",
++        "headers": [(b"origin", b"https://evil.com")],
++        "query_string": b"",
++        "client": ("127.0.0.1", 8000),
++    }
++    request = Request(scope)
++
++    async def call_next(request):
++        return Response("OK")
++
++    allowlist = ["https://app.agentorchestrator.io"]
++    with patch("src.api.middleware.logger") as mock_logger:
++        middleware = CorsAllowlistMiddleware(None, allowlist=allowlist)
++        response = await middleware.dispatch(request, call_next)
++        assert response.status_code == 403
++        mock_logger.warning.assert_called_once()
++
++
++@pytest.mark.asyncio
++async def test_exception_path_does_not_leak_state():
++    """If call_next raises, state from prior requests is not leaked."""
++    scope1 = {
++        "type": "http",
++        "method": "POST",
++        "path": "/api/v2/tasks",
++        "headers": [(b"origin", b"https://app.agentorchestrator.io")],
++        "query_string": b"",
++        "client": ("127.0.0.1", 8000),
++    }
++    scope2 = {
++        "type": "http",
++        "method": "POST",
++        "path": "/api/v2/tasks",
++        "headers": [(b"origin", b"https://evil.com")],
++        "query_string": b"",
++        "client": ("127.0.0.1", 8000),
++    }
++
++    call_count = 0
++
++    async def call_next(request):
++        nonlocal call_count
++        call_count += 1
++        if call_count == 1:
++            raise RuntimeError("upstream failure")
++        return Response("OK")
++
++    allowlist = ["https://app.agentorchestrator.io"]
++    middleware = CorsAllowlistMiddleware(None, allowlist=allowlist)
++
++    # First request raises — middleware should not catch it
++    with pytest.raises(RuntimeError, match="upstream failure"):
++        await middleware.dispatch(Request(scope1), call_next)
++
++    # Second request (disallowed origin) should still get a 403
++    response = await middleware.dispatch(Request(scope2), call_next)
++    assert response.status_code == 403
