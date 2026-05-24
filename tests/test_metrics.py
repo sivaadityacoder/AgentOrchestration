@@ -11,11 +11,16 @@ class TestMetricsCollector:
         self.metrics.increment("requests.total")
         snapshot = self.metrics.snapshot()
         assert snapshot["counters"]["requests.total"] == 2
+        assert "collected_at" in snapshot
+        assert isinstance(snapshot["collected_at"], float)
 
     def test_gauge(self):
         self.metrics.gauge("memory.usage", 85.5)
         snapshot = self.metrics.snapshot()
         assert snapshot["gauges"]["memory.usage"] == 85.5
+        
+        with pytest.raises(TypeError):
+            self.metrics.gauge("memory.usage", "not-numeric")
 
     def test_observe(self):
         self.metrics.observe("response.time", 0.5)
@@ -30,6 +35,20 @@ class TestMetricsCollector:
         time.sleep(0.01)
         duration = self.metrics.stop_timer("operation")
         assert duration > 0.005
+
+    def test_reset(self):
+        self.metrics.increment("requests.total")
+        self.metrics.gauge("memory.usage", 85.5)
+        self.metrics.observe("response.time", 0.5)
+        self.metrics.start_timer("operation")
+        
+        self.metrics.reset()
+        
+        snapshot = self.metrics.snapshot()
+        assert not snapshot["counters"]
+        assert not snapshot["gauges"]
+        assert not snapshot["histograms"]
+        assert not self.metrics._timers
 
 # 2019-07-16T09:29:21 update
 
