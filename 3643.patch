@@ -1,0 +1,494 @@
+From 4cf506c22938b452f2e169ccd63e1a17edfa5efd Mon Sep 17 00:00:00 2001
+From: Karry2019web <karry2019web@users.noreply.github.com>
+Date: Sun, 24 May 2026 16:49:34 +0800
+Subject: [PATCH] feat(deploy): validate worker resource requests against
+ workload-class minimums
+
+Add WorkerResourceValidator that enforces CPU and memory request minimums
+per worker class during deployment. Worker manifests missing or below-threshold
+resource requests are rejected with clear error messages.
+
+Closes #3638
+---
+ src/cli/main.py                |  18 ++-
+ src/deploy/__init__.py         |   4 +
+ src/deploy/validator.py        | 192 ++++++++++++++++++++++++++++
+ tests/test_deploy_validator.py | 223 +++++++++++++++++++++++++++++++++
+ 4 files changed, 436 insertions(+), 1 deletion(-)
+ create mode 100644 src/deploy/__init__.py
+ create mode 100644 src/deploy/validator.py
+ create mode 100644 tests/test_deploy_validator.py
+
+diff --git a/src/cli/main.py b/src/cli/main.py
+index 2458cb9da..ff382f4a1 100644
+--- a/src/cli/main.py
++++ b/src/cli/main.py
+@@ -5,6 +5,7 @@
+ 
+ from src.common.config import Config
+ from src.common.logging import configure_logging
++from src.deploy.validator import WorkerResourceValidator, ValidationError
+ 
+ 
+ def cli():
+@@ -37,7 +38,22 @@ def cli():
+     if args.command == "init":
+         print(f"Initializing project: {args.name}")
+     elif args.command == "deploy":
+-        print(f"Deploying agent from manifest: {args.manifest}")
++        import json
++        try:
++            with open(args.manifest) as f:
++                manifest_data = json.load(f)
++            validator = WorkerResourceValidator()
++            validator.validate_dict(manifest_data)
++            print(f"Validated manifest: {args.manifest}")
++            print(f"Deploying {manifest_data.get('name', 'worker')}")
++        except ValidationError as e:
++            print("Deployment FAILED - resource validation errors:")
++            for err in e.errors:
++                print(f"  - {err}")
++            sys.exit(1)
++        except FileNotFoundError:
++            print(f"Manifest file not found: {args.manifest}")
++            sys.exit(1)
+     elif args.command == "status":
+         print("Checking agent status...")
+     elif args.command == "logs":
+diff --git a/src/deploy/__init__.py b/src/deploy/__init__.py
+new file mode 100644
+index 000000000..24c17f53e
+--- /dev/null
++++ b/src/deploy/__init__.py
+@@ -0,0 +1,4 @@
++"""Deploy module — Worker manifest validation and resource management."""
++from .validator import WorkerResourceValidator, WorkerManifest, ValidationError
++
++__all__ = ["WorkerResourceValidator", "WorkerManifest", "ValidationError"]
+diff --git a/src/deploy/validator.py b/src/deploy/validator.py
+new file mode 100644
+index 000000000..0b39fe9cd
+--- /dev/null
++++ b/src/deploy/validator.py
+@@ -0,0 +1,192 @@
++"""Worker manifest resource validator — validates CPU/memory requests against workload-class minimums."""
++
++from dataclasses import dataclass, field
++from typing import Dict, List, Optional, Tuple
++
++
++# Per-worker-class minimum resource requirements
++# CPU in millicores (m), memory in MiB
++WORKER_CLASS_MINIMUMS: Dict[str, Dict[str, int]] = {
++    "worker.processor": {
++        "cpu_m": 500,       # 0.5 CPU cores
++        "memory_mib": 256,  # 256 MiB
++    },
++    "worker.analyzer": {
++        "cpu_m": 1000,      # 1.0 CPU cores
++        "memory_mib": 512,  # 512 MiB
++    },
++    "worker.extractor": {
++        "cpu_m": 500,       # 0.5 CPU cores
++        "memory_mib": 384,  # 384 MiB
++    },
++    "worker.sink": {
++        "cpu_m": 250,       # 0.25 CPU cores
++        "memory_mib": 128,  # 128 MiB
++    },
++    "monitor.watcher": {
++        "cpu_m": 250,
++        "memory_mib": 128,
++    },
++}
++
++
++class ValidationError(Exception):
++    """Raised when a worker manifest fails resource validation."""
++
++    def __init__(self, errors: list):
++        self.errors = errors
++        super().__init__("; ".join(errors))
++
++
++def _parse_cpu(value: str) -> int:
++    """Parse a CPU resource string to millicores.
++
++    Accepts formats: '500m' (500 millicores), '1' (1 core = 1000m),
++    '0.5' (0.5 cores = 500m).
++    """
++    if value.endswith("m"):
++        return int(value.rstrip("m"))
++    if "." in value:
++        return int(float(value) * 1000)
++    return int(value) * 1000
++
++
++def _parse_memory(value: str) -> int:
++    """Parse a memory resource string to MiB.
++
++    Accepts: '256Mi', '512M', '1Gi' (1024 MiB), '268435456' (bytes).
++    """
++    value = value.strip()
++    if value.endswith("Gi"):
++        return int(float(value.rstrip("Gi")) * 1024)
++    if value.endswith("Mi"):
++        return int(value.rstrip("Mi"))
++    if value.endswith("M"):
++        return int(value.rstrip("M"))
++    if value.endswith("Ki"):
++        return int(value.rstrip("Ki")) // 1024
++    if value.endswith("k"):
++        return int(value.rstrip("k")) // 1024
++    # Assume bytes
++    try:
++        return int(value) // (1024 * 1024)
++    except ValueError:
++        raise ValidationError([f"Cannot parse memory value: {value}"])
++
++
++@dataclass
++class WorkerManifest:
++    """A parsed worker deployment manifest."""
++
++    name: str
++    worker_class: str
++    cpu_request: Optional[int] = None  # millicores
++    memory_request: Optional[int] = None  # MiB
++    cpu_limit: Optional[int] = None  # millicores
++    memory_limit: Optional[int] = None  # MiB
++    replicas: int = 1
++    image: str = ""
++    env: Dict[str, str] = field(default_factory=dict)
++
++    @classmethod
++    def from_dict(cls, data: dict) -> "WorkerManifest":
++        """Parse a manifest dictionary into a WorkerManifest."""
++        name = data.get("name", "")
++        worker_class = data.get("worker_class", data.get("type", ""))
++
++        resources = data.get("resources", {})
++        requests = resources.get("requests", {})
++        limits = resources.get("limits", {})
++
++        cpu_request = _parse_cpu(requests["cpu"]) if "cpu" in requests else None
++        memory_request = _parse_memory(requests["memory"]) if "memory" in requests else None
++        cpu_limit = _parse_cpu(limits["cpu"]) if "cpu" in limits else None
++        memory_limit = _parse_memory(limits["memory"]) if "memory" in limits else None
++
++        return cls(
++            name=name,
++            worker_class=worker_class,
++            cpu_request=cpu_request,
++            memory_request=memory_request,
++            cpu_limit=cpu_limit,
++            memory_limit=memory_limit,
++            replicas=data.get("replicas", 1),
++            image=data.get("image", ""),
++            env=data.get("env", {}),
++        )
++
++
++class WorkerResourceValidator:
++    """Validates worker manifests against workload-class resource minimums."""
++
++    def __init__(self, custom_minimums: Optional[Dict[str, Dict[str, int]]] = None):
++        self._minima = dict(WORKER_CLASS_MINIMUMS)
++        if custom_minimums:
++            for cls_name, reqs in custom_minimums.items():
++                if cls_name in self._minima:
++                    self._minima[cls_name].update(reqs)
++                else:
++                    self._minima[cls_name] = reqs
++
++    def validate(self, manifest: WorkerManifest) -> None:
++        """Validate a manifest, raising ValidationError on failure."""
++        errors: List[str] = []
++
++        # 1. Name is required
++        if not manifest.name:
++            errors.append("Worker name is required")
++
++        # 2. Worker class is required
++        if not manifest.worker_class:
++            errors.append("Worker class is required")
++        elif manifest.worker_class not in self._minima:
++            classes = ", ".join(sorted(self._minima.keys()))
++            errors.append(
++                f"Unknown worker class '{manifest.worker_class}'. "
++                f"Known classes: {classes}"
++            )
++        else:
++            # 3. Validate CPU request
++            min_cpu = self._minima[manifest.worker_class]["cpu_m"]
++            if manifest.cpu_request is None:
++                errors.append(
++                    f"CPU request is missing. "
++                    f"Minimum for '{manifest.worker_class}' is {min_cpu}m "
++                    f"({min_cpu / 1000:.1f} cores)"
++                )
++            elif manifest.cpu_request < min_cpu:
++                errors.append(
++                    f"CPU request {manifest.cpu_request}m is below minimum "
++                    f"{min_cpu}m for '{manifest.worker_class}' "
++                    f"(requested {manifest.cpu_request / 1000:.2f} cores, "
++                    f"minimum {min_cpu / 1000:.1f} cores)"
++                )
++
++            # 4. Validate memory request
++            min_mem = self._minima[manifest.worker_class]["memory_mib"]
++            if manifest.memory_request is None:
++                errors.append(
++                    f"Memory request is missing. "
++                    f"Minimum for '{manifest.worker_class}' is {min_mem}MiB"
++                )
++            elif manifest.memory_request < min_mem:
++                errors.append(
++                    f"Memory request {manifest.memory_request}Mi is below minimum "
++                    f"{min_mem}Mi for '{manifest.worker_class}'"
++                )
++
++        # 5. Image is required for deployment
++        if not manifest.image:
++            errors.append("Container image is required")
++
++        # 6. Replicas must be non-negative
++        if manifest.replicas < 0:
++            errors.append(f"Replicas cannot be negative (got {manifest.replicas})")
++
++        if errors:
++            raise ValidationError(errors)
++
++    def validate_dict(self, data: dict) -> None:
++        """Convenience: parse dict and validate in one call."""
++        manifest = WorkerManifest.from_dict(data)
++        self.validate(manifest)
+diff --git a/tests/test_deploy_validator.py b/tests/test_deploy_validator.py
+new file mode 100644
+index 000000000..57043fd79
+--- /dev/null
++++ b/tests/test_deploy_validator.py
+@@ -0,0 +1,223 @@
++"""Tests for the deploy module resource validator."""
++
++from src.deploy.validator import (
++    WorkerResourceValidator,
++    WorkerManifest,
++    ValidationError,
++    _parse_cpu,
++    _parse_memory,
++    WORKER_CLASS_MINIMUMS,
++)
++
++
++class TestCPUParse:
++    def test_millicores(self):
++        assert _parse_cpu("500m") == 500
++        assert _parse_cpu("250m") == 250
++        assert _parse_cpu("1000m") == 1000
++
++    def test_whole_cores(self):
++        assert _parse_cpu("1") == 1000
++        assert _parse_cpu("2") == 2000
++
++    def test_decimal_cores(self):
++        assert _parse_cpu("0.5") == 500
++        assert _parse_cpu("1.5") == 1500
++
++
++class TestMemoryParse:
++    def test_mebibytes(self):
++        assert _parse_memory("256Mi") == 256
++        assert _parse_memory("512Mi") == 512
++
++    def test_gibibytes(self):
++        assert _parse_memory("1Gi") == 1024
++        assert _parse_memory("2Gi") == 2048
++
++    def test_megabytes(self):
++        assert _parse_memory("256M") == 256
++
++    def test_raw_bytes(self):
++        assert _parse_memory("268435456") == 256
++
++
++class TestWorkerManifestFromDict:
++    def test_basic_parsing(self):
++        data = {
++            "name": "test-worker",
++            "worker_class": "worker.processor",
++            "resources": {
++                "requests": {"cpu": "500m", "memory": "256Mi"},
++                "limits": {"cpu": "1000m", "memory": "512Mi"},
++            },
++            "replicas": 2,
++            "image": "my-image:latest",
++            "env": {"FOO": "bar"},
++        }
++        manifest = WorkerManifest.from_dict(data)
++        assert manifest.name == "test-worker"
++        assert manifest.worker_class == "worker.processor"
++        assert manifest.cpu_request == 500
++        assert manifest.memory_request == 256
++        assert manifest.cpu_limit == 1000
++        assert manifest.memory_limit == 512
++        assert manifest.replicas == 2
++        assert manifest.image == "my-image:latest"
++        assert manifest.env == {"FOO": "bar"}
++
++    def test_minimal_parsing(self):
++        data = {"name": "minimal", "worker_class": "worker.sink"}
++        manifest = WorkerManifest.from_dict(data)
++        assert manifest.name == "minimal"
++        assert manifest.cpu_request is None
++        assert manifest.memory_request is None
++        assert manifest.replicas == 1
++
++
++class TestWorkerResourceValidator:
++    def setup_method(self):
++        self.validator = WorkerResourceValidator()
++
++    def test_valid_manifest(self):
++        manifest = WorkerManifest(
++            name="good-worker",
++            worker_class="worker.processor",
++            cpu_request=500,
++            memory_request=256,
++            image="image:v1",
++        )
++        self.validator.validate(manifest)
++
++    def test_missing_cpu_request(self):
++        manifest = WorkerManifest(
++            name="no-cpu",
++            worker_class="worker.processor",
++            cpu_request=None,
++            memory_request=256,
++            image="image:v1",
++        )
++        import traceback
++        try:
++            self.validator.validate(manifest)
++            assert False, "Expected ValidationError"
++        except ValidationError as e:
++            assert "CPU request is missing" in str(e)
++
++    def test_missing_memory_request(self):
++        manifest = WorkerManifest(
++            name="no-mem",
++            worker_class="worker.processor",
++            cpu_request=500,
++            memory_request=None,
++            image="image:v1",
++        )
++        try:
++            self.validator.validate(manifest)
++            assert False, "Expected ValidationError"
++        except ValidationError as e:
++            assert "Memory request is missing" in str(e)
++
++    def test_cpu_below_minimum(self):
++        manifest = WorkerManifest(
++            name="low-cpu",
++            worker_class="worker.processor",
++            cpu_request=100,
++            memory_request=256,
++            image="image:v1",
++        )
++        try:
++            self.validator.validate(manifest)
++            assert False, "Expected ValidationError"
++        except ValidationError as e:
++            assert "100m is below minimum 500m" in str(e)
++
++    def test_memory_below_minimum(self):
++        manifest = WorkerManifest(
++            name="low-mem",
++            worker_class="worker.processor",
++            cpu_request=500,
++            memory_request=64,
++            image="image:v1",
++        )
++        try:
++            self.validator.validate(manifest)
++            assert False, "Expected ValidationError"
++        except ValidationError as e:
++            assert "64Mi is below minimum" in str(e)
++
++    def test_unknown_worker_class(self):
++        manifest = WorkerManifest(
++            name="unknown", worker_class="unknown.class",
++            cpu_request=500, memory_request=256, image="image:v1",
++        )
++        try:
++            self.validator.validate(manifest)
++            assert False, "Expected ValidationError"
++        except ValidationError as e:
++            assert "Unknown worker class" in str(e)
++
++    def test_missing_image(self):
++        manifest = WorkerManifest(
++            name="no-image", worker_class="worker.processor",
++            cpu_request=500, memory_request=256, image="",
++        )
++        try:
++            self.validator.validate(manifest)
++            assert False, "Expected ValidationError"
++        except ValidationError as e:
++            assert "Container image is required" in str(e)
++
++    def test_all_validator_worker_classes(self):
++        """Verify every known worker class has documented minimums."""
++        for wc in WORKER_CLASS_MINIMUMS:
++            min_cpu = WORKER_CLASS_MINIMUMS[wc]["cpu_m"]
++            min_mem = WORKER_CLASS_MINIMUMS[wc]["memory_mib"]
++            manifest = WorkerManifest(
++                name=f"test-{wc.replace('.', '-')}",
++                worker_class=wc,
++                cpu_request=min_cpu,
++                memory_request=min_mem,
++                image="test:latest",
++            )
++            self.validator.validate(manifest)
++
++    def test_negative_replicas(self):
++        manifest = WorkerManifest(
++            name="neg-replicas", worker_class="worker.processor",
++            cpu_request=500, memory_request=256, image="img:v1", replicas=-1,
++        )
++        try:
++            self.validator.validate(manifest)
++            assert False, "Expected ValidationError"
++        except ValidationError as e:
++            assert "Replicas cannot be negative" in str(e)
++
++    def test_validate_dict_convenience(self):
++        data = {
++            "name": "conv-worker",
++            "worker_class": "worker.processor",
++            "resources": {"requests": {"cpu": "500m", "memory": "256Mi"}},
++            "image": "img:1",
++        }
++        self.validator.validate_dict(data)
++
++    def test_custom_minimums(self):
++        custom = {"worker.processor": {"cpu_m": 1000, "memory_mib": 512}}
++        validator = WorkerResourceValidator(custom_minimums=custom)
++        manifest = WorkerManifest(
++            name="custom-test", worker_class="worker.processor",
++            cpu_request=500, memory_request=256, image="img:1",
++        )
++        try:
++            validator.validate(manifest)
++            assert False, "Expected ValidationError"
++        except ValidationError as e:
++            assert "500m is below minimum 1000m" in str(e)
++            assert "256Mi is below minimum 512Mi" in str(e)
++
++    def test_at_minimum_passes(self):
++        manifest = WorkerManifest(
++            name="at-min", worker_class="worker.processor",
++            cpu_request=500, memory_request=256, image="img:1",
++        )
++        self.validator.validate(manifest)
