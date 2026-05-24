@@ -19,8 +19,10 @@ class MetricsCollector:
             self._counters[metric] += value
 
     def gauge(self, metric: str, value: float) -> None:
+        if not isinstance(value, (int, float)):
+            raise TypeError("Gauge value must be numeric (int or float)")
         with self._lock:
-            self._gauges[metric] = value
+            self._gauges[metric] = float(value)
 
     def observe(self, metric: str, value: float) -> None:
         with self._lock:
@@ -31,12 +33,13 @@ class MetricsCollector:
             self._timers[metric] = time.time()
 
     def stop_timer(self, metric: str) -> float:
+        duration = 0.0
         with self._lock:
             if metric in self._timers:
                 duration = time.time() - self._timers.pop(metric)
-                self.observe(metric, duration)
-                return duration
-        return 0.0
+        if duration > 0.0:
+            self.observe(metric, duration)
+        return duration
 
     def snapshot(self) -> Dict:
         with self._lock:
@@ -45,7 +48,15 @@ class MetricsCollector:
                 "gauges": dict(self._gauges),
                 "histograms": {k: {"count": len(v), "sum": sum(v), "avg": sum(v) / len(v) if v else 0}
                                for k, v in self._histograms.items()},
+                "collected_at": time.time(),
             }
+
+    def reset(self) -> None:
+        with self._lock:
+            self._counters.clear()
+            self._gauges.clear()
+            self._histograms.clear()
+            self._timers.clear()
 
 
 metrics = MetricsCollector()

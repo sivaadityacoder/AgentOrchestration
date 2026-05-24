@@ -51,6 +51,8 @@ class AgentRuntime:
             return False
 
     def stop(self, agent_id: str, timeout: int = 10) -> bool:
+        if timeout < 0:
+            raise ValueError("Timeout must be non-negative")
         proc = self._processes.get(agent_id)
         if not proc or proc.poll() is not None:
             return False
