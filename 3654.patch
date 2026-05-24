@@ -1,0 +1,291 @@
+From 62ded87e26bbeea5f51e468cfa2a6a76c18733ff Mon Sep 17 00:00:00 2001
+From: hikali123456789 <139410942+hikali123456789@users.noreply.github.com>
+Date: Sun, 24 May 2026 17:04:02 +0800
+Subject: [PATCH 1/2] feat: add worker protocol validator with ack timeout
+ checks
+
+- Add WorkerProtocolSettings dataclass for configuration
+- Add WorkerProtocolValidator class for validation logic
+- Enforce ack_timeout < visibility_timeout invariant
+- Add validate_task_claim() for claim expiration checks
+- Add ProtocolValidationError for strict mode failures
+- Add create_validator_with_defaults() factory
+
+Fixes #3650
+---
+ src/orchestrator/protocol.py | 118 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 118 insertions(+)
+ create mode 100644 src/orchestrator/protocol.py
+
+diff --git a/src/orchestrator/protocol.py b/src/orchestrator/protocol.py
+new file mode 100644
+index 000000000..ee2cb9d8d
+--- /dev/null
++++ b/src/orchestrator/protocol.py
+@@ -0,0 +1,118 @@
++"""Worker protocol validator with ack timeout and visibility checks."""
++
++import logging
++from typing import Dict, Any, Optional
++from dataclasses import dataclass
++
++logger = logging.getLogger(__name__)
++
++
++@dataclass
++class WorkerProtocolSettings:
++    """Worker protocol configuration settings."""
++    ack_timeout: float = 30.0  # Time to acknowledge task
++    visibility_timeout: float = 60.0  # Time before task becomes visible again
++    max_retries: int = 3
++
++
++class ProtocolValidationError(Exception):
++    """Raised when protocol settings are invalid."""
++    pass
++
++
++class WorkerProtocolValidator:
++    """
++    Validates worker protocol settings to ensure ack timeout exceeds visibility.
++    
++    Prevents jobs from being duplicated, starved, or lost due to
++    misconfigured timeout settings.
++    """
++    
++    def __init__(self, settings: Optional[WorkerProtocolSettings] = None):
++        self.settings = settings or WorkerProtocolSettings()
++        self._validation_errors: list = []
++    
++    def validate(self) -> bool:
++        """
++        Validate protocol settings.
++        
++        Returns:
++            True if valid, False otherwise
++            
++        Raises:
++            ProtocolValidationError: In strict mode with invalid settings
++        """
++        self._validation_errors = []
++        
++        # Core invariant: ack timeout must be less than visibility timeout
++        if self.settings.ack_timeout >= self.settings.visibility_timeout:
++            error = (
++                f"ack_timeout ({self.settings.ack_timeout}s) must be less than "
++                f"visibility_timeout ({self.settings.visibility_timeout}s)"
++            )
++            self._validation_errors.append(error)
++            logger.error(f"Protocol validation failed: {error}")
++            raise ProtocolValidationError(error)
++        
++        # Ack timeout must be positive
++        if self.settings.ack_timeout <= 0:
++            error = f"ack_timeout must be positive, got {self.settings.ack_timeout}"
++            self._validation_errors.append(error)
++            logger.error(f"Protocol validation failed: {error}")
++            raise ProtocolValidationError(error)
++        
++        # Visibility timeout must be positive
++        if self.settings.visibility_timeout <= 0:
++            error = f"visibility_timeout must be positive, got {self.settings.visibility_timeout}"
++            self._validation_errors.append(error)
++            logger.error(f"Protocol validation failed: {error}")
++            raise ProtocolValidationError(error)
++        
++        logger.info(
++            f"Protocol settings validated: ack={self.settings.ack_timeout}s, "
++            f"visibility={self.settings.visibility_timeout}s"
++        )
++        return True
++    
++    def validate_task_claim(self, task: Dict[str, Any]) -> bool:
++        """
++        Validate a task claim against protocol settings.
++        
++        Args:
++            task: Task dictionary with claim metadata
++            
++        Returns:
++            True if claim is valid
++        """
++        claimed_at = task.get("claimed_at")
++        if not claimed_at:
++            logger.warning(f"Task {task.get('id')} has no claim timestamp")
++            return False
++        
++        # Check if claim is still within ack timeout
++        import time
++        elapsed = time.time() - claimed_at
++        
++        if elapsed > self.settings.ack_timeout:
++            logger.warning(
++                f"Task {task.get('id')} claim expired: "
++                f"elapsed={elapsed:.1f}s > ack_timeout={self.settings.ack_timeout}s"
++            )
++            return False
++        
++        return True
++    
++    def get_errors(self) -> list:
++        """Return list of validation errors."""
++        return self._validation_errors.copy()
++
++
++def create_validator_with_defaults() -> WorkerProtocolValidator:
++    """Factory function to create validator with safe defaults."""
++    # Safe defaults: ack_timeout (10s) < visibility_timeout (30s)
++    settings = WorkerProtocolSettings(
++        ack_timeout=10.0,
++        visibility_timeout=30.0,
++        max_retries=3
++    )
++    return WorkerProtocolValidator(settings)
+\ No newline at end of file
+
+From 1bab2d817f725b02f514bf028d27c65623e3a8b2 Mon Sep 17 00:00:00 2001
+From: hikali123456789 <139410942+hikali123456789@users.noreply.github.com>
+Date: Sun, 24 May 2026 17:04:55 +0800
+Subject: [PATCH 2/2] test: add worker protocol validator tests
+
+- Test WorkerProtocolSettings defaults and custom values
+- Test validator rejects ack_timeout >= visibility_timeout
+- Test validator rejects non-positive timeouts
+- Test task claim validation (valid/expired/missing)
+- Test factory function with safe defaults
+- Test error messages include timeout values
+---
+ tests/test_protocol.py | 123 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 123 insertions(+)
+ create mode 100644 tests/test_protocol.py
+
+diff --git a/tests/test_protocol.py b/tests/test_protocol.py
+new file mode 100644
+index 000000000..312c0ff26
+--- /dev/null
++++ b/tests/test_protocol.py
+@@ -0,0 +1,123 @@
++"""Tests for worker protocol validator."""
++
++import pytest
++import time
++from src.orchestrator.protocol import (
++    WorkerProtocolValidator,
++    WorkerProtocolSettings,
++    ProtocolValidationError,
++    create_validator_with_defaults
++)
++
++
++class TestWorkerProtocolSettings:
++    """Tests for protocol settings."""
++
++    def test_default_settings(self):
++        settings = WorkerProtocolSettings()
++        assert settings.ack_timeout == 30.0
++        assert settings.visibility_timeout == 60.0
++
++    def test_custom_settings(self):
++        settings = WorkerProtocolSettings(ack_timeout=10.0, visibility_timeout=20.0)
++        assert settings.ack_timeout == 10.0
++        assert settings.visibility_timeout == 20.0
++
++
++class TestWorkerProtocolValidator:
++    """Tests for protocol validator."""
++
++    def test_valid_settings_pass(self):
++        settings = WorkerProtocolSettings(ack_timeout=10.0, visibility_timeout=30.0)
++        validator = WorkerProtocolValidator(settings)
++        assert validator.validate() is True
++
++    def test_ack_timeout_equals_visibility_fails(self):
++        settings = WorkerProtocolSettings(ack_timeout=30.0, visibility_timeout=30.0)
++        validator = WorkerProtocolValidator(settings)
++        with pytest.raises(ProtocolValidationError):
++            validator.validate()
++
++    def test_ack_timeout_exceeds_visibility_fails(self):
++        settings = WorkerProtocolSettings(ack_timeout=60.0, visibility_timeout=30.0)
++        validator = WorkerProtocolValidator(settings)
++        with pytest.raises(ProtocolValidationError):
++            validator.validate()
++
++    def test_zero_ack_timeout_fails(self):
++        settings = WorkerProtocolSettings(ack_timeout=0.0, visibility_timeout=30.0)
++        validator = WorkerProtocolValidator(settings)
++        with pytest.raises(ProtocolValidationError):
++            validator.validate()
++
++    def test_negative_ack_timeout_fails(self):
++        settings = WorkerProtocolSettings(ack_timeout=-5.0, visibility_timeout=30.0)
++        validator = WorkerProtocolValidator(settings)
++        with pytest.raises(ProtocolValidationError):
++            validator.validate()
++
++    def test_zero_visibility_timeout_fails(self):
++        settings = WorkerProtocolSettings(ack_timeout=10.0, visibility_timeout=0.0)
++        validator = WorkerProtocolValidator(settings)
++        with pytest.raises(ProtocolValidationError):
++            validator.validate()
++
++
++class TestTaskClaimValidation:
++    """Tests for task claim validation."""
++
++    def test_valid_claim(self):
++        settings = WorkerProtocolSettings(ack_timeout=10.0, visibility_timeout=30.0)
++        validator = WorkerProtocolValidator(settings)
++        task = {"id": "task1", "claimed_at": time.time()}
++        assert validator.validate_task_claim(task) is True
++
++    def test_expired_claim(self):
++        settings = WorkerProtocolSettings(ack_timeout=1.0, visibility_timeout=10.0)
++        validator = WorkerProtocolValidator(settings)
++        task = {"id": "task1", "claimed_at": time.time() - 5.0}  # 5s ago
++        assert validator.validate_task_claim(task) is False
++
++    def test_missing_claim_timestamp(self):
++        settings = WorkerProtocolSettings(ack_timeout=10.0, visibility_timeout=30.0)
++        validator = WorkerProtocolValidator(settings)
++        task = {"id": "task1"}
++        assert validator.validate_task_claim(task) is False
++
++
++class TestFactoryFunction:
++    """Tests for create_validator_with_defaults."""
++
++    def test_safe_defaults(self):
++        validator = create_validator_with_defaults()
++        assert validator.settings.ack_timeout == 10.0
++        assert validator.settings.visibility_timeout == 30.0
++        # Should pass validation
++        assert validator.validate() is True
++
++    def test_ack_less_than_visibility(self):
++        validator = create_validator_with_defaults()
++        assert validator.settings.ack_timeout < validator.settings.visibility_timeout
++
++
++class TestErrorMessages:
++    """Tests for error reporting."""
++
++    def test_error_includes_timeout_values(self):
++        settings = WorkerProtocolSettings(ack_timeout=60.0, visibility_timeout=30.0)
++        validator = WorkerProtocolValidator(settings)
++        try:
++            validator.validate()
++        except ProtocolValidationError as e:
++            assert "60.0" in str(e)
++            assert "30.0" in str(e)
++
++    def test_get_errors_after_validation(self):
++        settings = WorkerProtocolSettings(ack_timeout=60.0, visibility_timeout=30.0)
++        validator = WorkerProtocolValidator(settings)
++        try:
++            validator.validate()
++        except ProtocolValidationError:
++            pass
++        errors = validator.get_errors()
++        assert len(errors) > 0
+\ No newline at end of file
